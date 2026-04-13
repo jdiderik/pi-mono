@@ -85,15 +85,51 @@ function prepareEditArguments(input: unknown): EditToolInput {
 		return input as EditToolInput;
 	}
 
-	const args = input as LegacyEditToolInput;
-	if (typeof args.oldText !== "string" || typeof args.newText !== "string") {
-		return input as EditToolInput;
+	let args = input as LegacyEditToolInput;
+
+	// Shim 1: top-level oldText/newText → wrap into edits array.
+	// Some models forget the edits[] array entirely and emit oldText/newText
+	// at the top level alongside path.
+	if (typeof args.oldText === "string" && typeof args.newText === "string") {
+		const edits = Array.isArray(args.edits) ? [...args.edits] : [];
+		edits.push({ oldText: args.oldText, newText: args.newText });
+		const { oldText: _oldText, newText: _newText, ...rest } = args;
+		args = { ...rest, edits } as LegacyEditToolInput;
 	}
 
-	const edits = Array.isArray(args.edits) ? [...args.edits] : [];
-	edits.push({ oldText: args.oldText, newText: args.newText });
-	const { oldText: _oldText, newText: _newText, ...rest } = args;
-	return { ...rest, edits } as EditToolInput;
+	// Shim 2: strip extra properties from each edit element.
+	// Some models emit `path` (or other fields) inside each element in
+	// addition to (or instead of) the top-level path. The schema is strict
+	// (additionalProperties: false), so the validator rejects the call with
+	// a generic "must NOT have additional properties" error. Without this
+	// shim, the model receives a vague error and tends to retry with the
+	// same wrong shape, sometimes looping for hundreds of calls.
+	//
+	// If the top-level `path` is missing AND a path appears inside an edit
+	// element, lift the first one to the top level.
+	if (Array.isArray(args.edits)) {
+		const hasExtras = args.edits.some(
+			(edit) =>
+				edit && typeof edit === "object" && Object.keys(edit).some((k) => k !== "oldText" && k !== "newText"),
+		);
+		if (hasExtras) {
+			let liftedPath: string | undefined;
+			const cleaned = args.edits.map((edit) => {
+				if (!edit || typeof edit !== "object") return edit;
+				const e = edit as { oldText?: unknown; newText?: unknown; path?: unknown };
+				if (typeof e.path === "string" && liftedPath === undefined) {
+					liftedPath = e.path;
+				}
+				return { oldText: e.oldText, newText: e.newText };
+			});
+			args = { ...args, edits: cleaned } as LegacyEditToolInput;
+			if (typeof args.path !== "string" && liftedPath !== undefined) {
+				args = { ...args, path: liftedPath };
+			}
+		}
+	}
+
+	return args as EditToolInput;
 }
 
 function validateEditInput(input: EditToolInput): { path: string; edits: Edit[] } {
